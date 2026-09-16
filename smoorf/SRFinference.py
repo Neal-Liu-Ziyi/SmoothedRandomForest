@@ -21,7 +21,7 @@ With ``K_t`` the per-tree effective kernel and ``y`` the training targets,
 
     tree_pred[t, j] = K_t[j, :] @ y                          # (n_trees, n_test)
     inter_var[j]    = Var_t(tree_pred[:, j])    (ddof=0)
-    intra_var[j]    = Mean_t(K_t[j, :] @ y² - tree_pred[t, j]²)
+    intra_var[j]    = Mean_t(Var under K_t[j, :] of training-aligned leaf means)
     model_var       = MSE(mean_t tree_pred_train, y)
 
 Calibrated (only applied when ``predict(..., calibrate=True)`` and the
@@ -49,7 +49,7 @@ from joblib import Parallel, delayed
 from sklearn.metrics import mean_squared_error
 
 from smoorf.Hypsecant import HyperbolicSecant
-from smoorf.TreeInfoExtractor import SklearnTreeInfoExtractor
+from smoorf.TreeInfoExtractor import SklearnTreeInfoExtractor, leaf_prediction_variances
 
 
 class SRFInference:
@@ -91,6 +91,7 @@ class SRFInference:
         self.rf = None
         self.X_train = None
         self.y_train = None
+        self.leaf_predictions = None   # (n_trees, n_train), unique-inbag leaf means
         self.tree_info = None
         self.bounds = None              # (n_trees, n_train, n_features, 2)
         self.scaling_vect = None        # (n_trees, n_train)
@@ -134,10 +135,11 @@ class SRFInference:
         results = Parallel(n_jobs=self.n_jobs)(
             delayed(self._extract_one_tree)(idx) for idx in range(n_trees)
         )
-        tree_info, scaling_vects, bounds, _ = zip(*results)
+        tree_info, scaling_vects, bounds, extractors = zip(*results)
         self.tree_info = list(tree_info)
         self.bounds = np.asarray(bounds)
         self.scaling_vect = np.asarray(scaling_vects)
+        self.leaf_predictions = np.stack([ex.get_sample_leaf_predictions() for ex in extractors])
 
         self.coef = float(coef) if coef is not None else None
         self.intercept = float(intercept) if intercept is not None else None
@@ -275,7 +277,8 @@ class SRFInference:
         Returns
         -------
         intra_var : np.ndarray, shape (n_X,)
-            ``Mean_t(K_t @ y² - (K_t @ y)²)``.
+            Weighted variance of the current leaf means, averaged across trees.
+            This excludes the within-leaf dispersion of raw training responses.
         inter_var : np.ndarray, shape (n_X,)
             ``Var_t(K_t @ y)``  with ``ddof=0``.
         model_var : float
@@ -288,11 +291,20 @@ class SRFInference:
         intra_var, inter_var = self._intra_inter_from(K_t, tree_pred)
         return intra_var, inter_var, self._raw_model_var()
 
+    def get_leaf_predictions(self):
+        """Return training-aligned leaf means; rebuild the cache for older objects."""
+        self._check_fitted()
+        if getattr(self, 'leaf_predictions', None) is None:
+            self.leaf_predictions = np.stack([
+                SklearnTreeInfoExtractor(self.rf, t, self.X_train, self.y_train)
+                .get_sample_leaf_predictions()
+                for t in range(len(self.rf.estimators_))
+            ])
+        return self.leaf_predictions.copy()
+
     def _intra_inter_from(self, K_t, tree_pred):
         inter_var = np.var(tree_pred, axis=0, ddof=0)
-        y_sq = self.y_train ** 2
-        tree_y_sq = K_t @ y_sq
-        intra_var = (tree_y_sq - tree_pred ** 2).mean(axis=0)
+        intra_var = leaf_prediction_variances(K_t, self.get_leaf_predictions()).mean(axis=0)
         return intra_var, inter_var
 
     def _train_pred_mean(self):

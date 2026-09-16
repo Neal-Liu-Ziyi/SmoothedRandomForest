@@ -85,6 +85,7 @@ class SRFnetOOB(nn.Module):
         self.rf = None
         self.X_train = None
         self.y_train = None
+        self.leaf_predictions = None  # (n_trees, n_train), unique-inbag leaf means
         self.bounds = None
         self.scaling_vect = None
         self.n_features = None
@@ -363,6 +364,7 @@ class SRFnetOOB(nn.Module):
         # Convert to numpy arrays
         self.bounds = np.array(bounds_list)
         self.scaling_vect = np.array(scaling_vect_list)
+        self.leaf_predictions = np.stack([ex.get_sample_leaf_predictions() for ex in extractors])
         
         if verbose:
             print(f"Bounds shape: {self.bounds.shape}")
@@ -529,6 +531,50 @@ class SRFnetOOB(nn.Module):
         
         return self
     
+    def get_leaf_predictions(self):
+        """Return training-aligned leaf means; rebuild the cache for older objects."""
+        if self.rf is None or self.y_train is None:
+            raise ValueError("Fit the model or load its training data first.")
+        if getattr(self, 'leaf_predictions', None) is None:
+            self.leaf_predictions = np.stack([
+                SklearnTreeInfoExtractor(self.rf, t, self.X_train, self.y_train)
+                .get_sample_leaf_predictions()
+                for t in range(len(self.rf.estimators_))
+            ])
+        return self.leaf_predictions.copy()
+
+    def _leaf_prediction_variances(self, probabilities, batch_size=512):
+        """Per-tree Var_z[f(z)] with unchanged weights and unique-inbag leaf means.
+
+        Weighted centered squares are equivalent to E[c^2] - E[c]^2 and avoid
+        cancellation. Only variance arithmetic uses float64; prediction and loss
+        paths retain their original arithmetic. Small batches bound extra memory.
+        """
+        leaves = torch.as_tensor(self.get_leaf_predictions(), dtype=torch.float64,
+                                 device=probabilities.device)
+        if probabilities.ndim != 3 or tuple(leaves.shape) != (probabilities.shape[0], probabilities.shape[2]):
+            raise ValueError("Leaf predictions must match tree and training-column axes.")
+        if probabilities.shape[2] == 0 or batch_size < 1 or not torch.isfinite(leaves).all():
+            raise ValueError("Invalid leaf predictions or batch size.")
+        variances = []
+        for t in range(probabilities.shape[0]):
+            centered = leaves[t] - leaves[t, 0]
+            chunks = []
+            for start in range(0, probabilities.shape[1], batch_size):
+                w = probabilities[t, start:start + batch_size].to(torch.float64)
+                mass = w.sum(dim=1)
+                if (not torch.isfinite(w).all() or (w < 0).any() or
+                        not torch.allclose(mass, torch.ones_like(mass), rtol=1e-5, atol=1e-8)):
+                    raise ValueError("Variance requires finite nonnegative probability rows summing to one.")
+                mean = (w * centered).sum(dim=1) / mass
+                deviations = centered[None, :] - mean[:, None]
+                chunks.append((w * deviations.square()).sum(dim=1) / mass)
+            variances.append(torch.cat(chunks) if chunks else leaves.new_empty((0,)))
+        result = torch.stack(variances)
+        if not torch.isfinite(result).all():
+            raise ValueError("Non-finite leaf prediction variance.")
+        return result
+
     def _compute_model_variance(self):
         """
         Compute model variance (training set MSE)
@@ -596,12 +642,8 @@ class SRFnetOOB(nn.Module):
                 inter_tree_var = torch.var(tree_predictions, dim=0, unbiased=False)  # (batch_size,)
                 
                 # 2. Intra-tree variance (average variance within each tree)
-                y_squared = y_train_tensor ** 2
-                # E[y²] for each tree
-                tree_y_squared = torch.matmul(prob_matrix, y_squared)  # (n_trees, batch_size)
-                # Var(y) = E[y²] - E[y]²
-                tree_variances = tree_y_squared - tree_predictions ** 2  # (n_trees, batch_size)
-                intra_tree_var = torch.mean(tree_variances, dim=0)  # (batch_size,)
+                tree_variances = self._leaf_prediction_variances(prob_matrix)
+                intra_tree_var = torch.mean(tree_variances, dim=0)
                 
                 # 3. Model variance (training set MSE, constant for all test points)
                 model_var = self._compute_model_variance()
@@ -695,12 +737,8 @@ class SRFnetOOB(nn.Module):
             inter_tree_var = torch.var(tree_predictions, dim=0, unbiased=False)  # (batch_size,)
             
             # 2. Intra-tree variance (average variance within each tree)
-            y_squared = y_train_tensor ** 2
-            # E[y²] for each tree
-            tree_y_squared = torch.matmul(prob_matrix, y_squared)  # (n_trees, batch_size)
-            # Var(y) = E[y²] - E[y]²
-            tree_variances = tree_y_squared - tree_predictions ** 2  # (n_trees, batch_size)
-            intra_tree_var = torch.mean(tree_variances, dim=0)  # (batch_size,)
+            tree_variances = self._leaf_prediction_variances(prob_matrix)
+            intra_tree_var = torch.mean(tree_variances, dim=0)
             
             # 3. Model variance (training set MSE, scalar)
             model_var = self._compute_model_variance()

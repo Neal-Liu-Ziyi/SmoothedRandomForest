@@ -201,6 +201,16 @@ class SklearnTreeInfoExtractor:
         y_means = [leaf['mean_y'] for leaf in self.leaf_info_data]
         return np.array(y_means).reshape(-1, 1)
 
+    def get_sample_leaf_predictions(self):
+        """Leaf means in training-column order, using the existing unique-inbag rule."""
+        means = {leaf['original_node_idx']: leaf['mean_y'] for leaf in self.leaf_info_data}
+        values = np.asarray([
+            means[info['original_node_idx']] for info in self.sample_info_data
+        ], dtype=np.float64)
+        if values.shape != (len(self.X),) or not np.isfinite(values).all():
+            raise ValueError("Invalid leaf predictions or training-column alignment.")
+        return values
+
     def get_y_scaling(self):
         """
         Scaling y by samples in leaf and if used in tree
@@ -252,3 +262,37 @@ class SklearnTreeInfoExtractor:
 
 
 
+
+def leaf_prediction_variances(weights, leaf_predictions, batch_size=512):
+    """Return per-tree Var_z[f(z)] from leaf constants, not raw response squares.
+
+    weights: (n_trees, n_queries, n_train); leaf_predictions: (n_trees, n_train).
+    Compute the equivalent weighted centered-square expression in float64 and
+    small query batches. Dividing by row mass removes normalization round-off;
+    genuinely unnormalized or empty rows are rejected. No input array is changed.
+    """
+    weights = np.asarray(weights)
+    leaves = np.asarray(leaf_predictions, dtype=np.float64)
+    if weights.ndim != 3 or leaves.shape != (weights.shape[0], weights.shape[2]):
+        raise ValueError("Leaf predictions must match the tree and training-column axes.")
+    if weights.shape[2] == 0 or batch_size < 1 or not np.isfinite(leaves).all():
+        raise ValueError("Invalid leaf predictions or batch size.")
+    result = np.empty(weights.shape[:2], dtype=np.float64)
+    for t in range(weights.shape[0]):
+        # Subtract a fixed leaf value first to retain precision for offset responses.
+        centered = leaves[t] - leaves[t, 0]
+        for start in range(0, weights.shape[1], batch_size):
+            stop = min(start + batch_size, weights.shape[1])
+            w = np.asarray(weights[t, start:stop], dtype=np.float64)
+            mass = w.sum(axis=1)
+            if (not np.isfinite(w).all() or (w < 0).any() or
+                    not np.allclose(mass, 1.0, rtol=1e-5, atol=1e-8)):
+                raise ValueError("Variance requires finite nonnegative probability rows summing to one.")
+            mean = np.einsum('qn,n->q', w, centered, optimize=False) / mass
+            deviations = centered[None, :] - mean[:, None]
+            result[t, start:stop] = np.einsum(
+                'qn,qn->q', w, deviations ** 2, optimize=False
+            ) / mass
+    if not np.isfinite(result).all():
+        raise ValueError("Non-finite leaf prediction variance.")
+    return result
